@@ -1157,6 +1157,10 @@ html, body { background: var(--bg); color: var(--text-dim); font-family: 'DM Mon
     <div id="sweep-compare-container"></div>
   </div>
   <div class="zone-card mb-12">
+    <div class="section-label">CONFIDENCE BREAKDOWN</div>
+    <div id="weight-breakdown-container"></div>
+  </div>
+  <div class="zone-card mb-12">
     <div class="section-label">ZONE ANALYSIS</div>
     <div id="zones-container"></div>
   </div>
@@ -2205,6 +2209,68 @@ async function renderSweepCompare(container, beforeUrl, afterUrl) {
 }
 
 // ═══════════════════════════════════════════════════════════
+//  Confidence breakdown — what actually fed results.probability
+// ═══════════════════════════════════════════════════════════
+// Lists every signal source by weight, so the few-shot contribution in
+// particular is never silently 0% with no explanation (Global Constraint).
+function renderWeightBreakdown(results) {
+  const rows = [];
+
+  // Pixel/Hough/GLCM signatures — already surfaced findings, reuse them
+  // rather than re-deriving per-signature weights.
+  (results.findings || []).forEach(f => {
+    rows.push({
+      label: f.label, pct: Math.round(f.score * 100),
+      detail: f.confidence + ' CONFIDENCE', color: '#c9a84c',
+    });
+  });
+  if (!results.findings || !results.findings.length) {
+    rows.push({ label: 'PIXEL SIGNATURES', pct: Math.round(results.probability * 100), detail: 'BASE SCORE', color: '#c9a84c' });
+  }
+
+  // Few-shot (confirmed-history) signal — Task 4's blend input.
+  const fs = results.fewShot || { score: 0, weight: 0, doorCount: 0, normalCount: 0 };
+  const weightPct = Math.round(fs.weight * 100);
+  if (fs.weight > 0) {
+    rows.push({
+      label: 'CONFIRMED-HISTORY MATCH', pct: weightPct,
+      detail: `${Math.round(fs.score * 100)}% DOOR AMONG NEAREST CONFIRMED`, color: '#4c94c9',
+    });
+  } else {
+    const needDoor = Math.max(0, LiminalScoring.MIN_BANK_PER_LABEL - (fs.doorCount || 0));
+    const needNormal = Math.max(0, LiminalScoring.MIN_BANK_PER_LABEL - (fs.normalCount || 0));
+    const needParts = [];
+    if (needDoor > 0) needParts.push(`${needDoor} more DOOR`);
+    if (needNormal > 0) needParts.push(`${needNormal} more NORMAL`);
+    const needText = needParts.length ? `need ${needParts.join(', ')} confirmed` : 'awaiting next scan';
+    rows.push({
+      label: 'CONFIRMED-HISTORY MATCH', pct: 0,
+      detail: `0% — not enough confirmed scans yet (${needText})`, color: '#555566',
+    });
+  }
+
+  // Signed-symmetry — only reported here if it was confident enough to
+  // actually drive the swing diagram (see renderSwingDiagram's own gate).
+  const signedSym = results.metrics?.signedSymmetry;
+  if (signedSym != null) {
+    const confident = Math.abs(signedSym) >= LiminalScoring.SWING_CONFIDENCE_THRESHOLD;
+    rows.push({
+      label: 'SIGNED SYMMETRY (SWING)', pct: Math.round(Math.abs(signedSym) * 100),
+      detail: confident ? 'FED SWING DIAGRAM' : 'BELOW SWING-DIAGRAM THRESHOLD — not used', color: confident ? '#c9a84c' : '#555566',
+    });
+  }
+
+  return rows.map(row => `
+    <div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--border)">
+      <div style="flex:1">
+        <div style="font-size:9px;letter-spacing:0.08em;color:var(--text-dim)">${row.label}</div>
+        <div style="font-size:8px;color:var(--text-ghost);margin-top:1px">${row.detail}</div>
+      </div>
+      <div style="font-size:11px;font-family:'Cinzel',serif;color:${row.color};flex-shrink:0">${row.pct}%</div>
+    </div>`).join('');
+}
+
+// ═══════════════════════════════════════════════════════════
 //  APP
 // ═══════════════════════════════════════════════════════════
 const app = {
@@ -2889,10 +2955,17 @@ const app = {
     const confirmed = await scanDB.getConfirmed();
     const fewShot = mlData
       ? LiminalScoring.fewShotProbability(mlData.embedding, confirmed)
-      : {score: 0, weight: 0};
+      : {
+          score: 0, weight: 0,
+          // No embedding to rank against (ML unavailable this scan), but we
+          // can still report the bank's label counts for the breakdown panel.
+          doorCount: confirmed.filter(c => c.label === 'door').length,
+          normalCount: confirmed.filter(c => c.label === 'normal').length,
+        };
     results.probability = LiminalScoring.blendProbability(results.probability, fewShot);
     results.probLow = clamp(results.probability - results.margin);
     results.probHigh = clamp(results.probability + results.margin);
+    results.fewShot = fewShot;
 
     // Update the ring UI from the single source-of-truth probability —
     // no more separate ring-only blend.
@@ -3293,6 +3366,10 @@ Respond ONLY in this exact JSON (no markdown backticks, no text outside JSON):
     } else if (sweepCard) {
       sweepCard.style.display = 'none';
     }
+
+    // Confidence breakdown — every signal that fed results.probability
+    const breakdownEl = document.getElementById('weight-breakdown-container');
+    if (breakdownEl) breakdownEl.innerHTML = renderWeightBreakdown(r);
 
     // Zones
     const zEl = document.getElementById('zones-container');
