@@ -12,7 +12,18 @@
     db: null,
     STORE: 'scans',
     DB_NAME: 'LIMINAL_SCANS',
-    DB_VERSION: 3,
+    // v4: fixes two bugs found in whole-branch review of v3 —
+    //  1. getAll() used to read via the `timestamp` index, which silently
+    //     excludes any record missing that property. The real app's save()
+    //     has never set `timestamp`, so every real scan was invisible.
+    //     getAll() now reads the full store and sorts in memory, falling
+    //     back to `id` when `timestamp` is absent.
+    //  2. The v3 `label` index collided with the app's own pre-existing
+    //     `label` field (the session wall name, or the literal "SCAN"),
+    //     which every saved record already carries — so every record
+    //     looked "confirmed". Confirmation now lives in a separate
+    //     `confirmedLabel` field/index that only confirm() ever sets.
+    DB_VERSION: 4,
 
     async open() {
       return new Promise((res, rej) => {
@@ -30,8 +41,23 @@
           if (!store.indexNames.contains('label')) {
             store.createIndex('label', 'label', { unique: false });
           }
+          if (!store.indexNames.contains('confirmedLabel')) {
+            store.createIndex('confirmedLabel', 'confirmedLabel', { unique: false });
+          }
         };
-        req.onsuccess = e => { this.db = e.target.result; res(this.db); };
+        // If another tab/window still holds an older-version connection
+        // open, this request blocks indefinitely instead of resolving or
+        // rejecting — leaving an `await scanDB.open()` caller (e.g.
+        // capture()) hung forever. Reject explicitly instead.
+        req.onblocked = () => rej(new Error('scanDB.open: blocked by another open LIMINAL tab — close it and retry'));
+        req.onsuccess = e => {
+          const db = e.target.result;
+          // Let a future version upgrade (from another tab) proceed
+          // instead of blocking it forever.
+          db.onversionchange = () => db.close();
+          this.db = db;
+          res(this.db);
+        };
         req.onerror = () => rej(req.error);
       });
     },
@@ -50,8 +76,14 @@
       if (!this.db) await this.open();
       return new Promise((res, rej) => {
         const tx = this.db.transaction(this.STORE, 'readonly');
-        const req = tx.objectStore(this.STORE).index('timestamp').getAll();
-        req.onsuccess = () => res(req.result.reverse()); // newest first
+        const req = tx.objectStore(this.STORE).getAll();
+        req.onsuccess = () => {
+          // Newest first. Legacy/incomplete records may lack `timestamp`
+          // entirely (see DB_VERSION note above) — fall back to `id`,
+          // which is monotonically increasing under autoIncrement.
+          const sorted = req.result.slice().sort((a, b) => (b.timestamp ?? b.id) - (a.timestamp ?? a.id));
+          res(sorted);
+        };
         req.onerror = () => rej(req.error);
       });
     },
@@ -69,7 +101,12 @@
     // Mark a history record as confirmed door/normal, storing the embedding
     // used for future few-shot matching. Overwrites any prior confirm on
     // the same id (per Review Focus: no duplicate bank entries).
-    async confirm(id, label, embedding) {
+    //
+    // Stored under `confirmedLabel`, deliberately NOT `label` — every
+    // record the app saves already has a `label` field (the session wall
+    // name, or "SCAN"), so reusing that name would make every scan look
+    // confirmed (see DB_VERSION note above).
+    async confirm(id, confirmedLabel, embedding) {
       if (!this.db) await this.open();
       return new Promise((res, rej) => {
         const tx = this.db.transaction(this.STORE, 'readwrite');
@@ -78,7 +115,7 @@
         getReq.onsuccess = () => {
           const record = getReq.result;
           if (!record) { rej(new Error(`scanDB.confirm: no record with id ${id}`)); return; }
-          record.label = label;
+          record.confirmedLabel = confirmedLabel;
           record.embedding = embedding;
           const putReq = store.put(record);
           putReq.onsuccess = () => res();
@@ -88,15 +125,16 @@
       });
     },
 
-    // Returns only the confirmed records (label set), as plain
-    // {label, embedding} pairs for scoring.js's fewShotProbability.
-    // Pre-v6 records simply lack `label` (undefined), so they're
-    // naturally excluded rather than throwing.
+    // Returns only the confirmed records (confirmedLabel set to 'door' or
+    // 'normal'), as plain {label, embedding} pairs for scoring.js's
+    // fewShotProbability. Every record — confirmed or not — carries the
+    // app's own unrelated `label` field (wall name / "SCAN"), so this
+    // deliberately checks `confirmedLabel`, not `label`.
     async getConfirmed() {
       const all = await this.getAll();
       return all
-        .filter(r => r.label !== undefined && r.label !== null)
-        .map(r => ({ label: r.label, embedding: r.embedding }));
+        .filter(r => r.confirmedLabel === 'door' || r.confirmedLabel === 'normal')
+        .map(r => ({ label: r.confirmedLabel, embedding: r.embedding }));
     },
   };
 

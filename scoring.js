@@ -38,6 +38,9 @@
   }
 
   function fewShotProbability(embedding, confirmed) {
+    // Counts reflect everything the user actually confirmed, corrupt
+    // embeddings included — this is what drives the "need N more"
+    // messaging, which is about labels, not usable vectors.
     const doorCount = confirmed.filter(c => c.label === 'door').length;
     const normalCount = confirmed.filter(c => c.label === 'normal').length;
 
@@ -45,7 +48,20 @@
       return { score: 0, weight: 0, doorCount, normalCount };
     }
 
-    const ranked = confirmed
+    // Defensive: a bank entry can have a missing or mismatched-length
+    // embedding (corrupt save, a future model/embedding-size change).
+    // cosineDistance throws on a length mismatch, and that throw would
+    // otherwise propagate out of capture() mid-scan — skip those entries
+    // instead of ranking against them.
+    const usable = Array.isArray(embedding)
+      ? confirmed.filter(c => Array.isArray(c.embedding) && c.embedding.length === embedding.length)
+      : [];
+
+    if (!usable.length) {
+      return { score: 0, weight: 0, doorCount, normalCount };
+    }
+
+    const ranked = usable
       .map(c => ({ label: c.label, distance: cosineDistance(embedding, c.embedding) }))
       .sort((a, b) => a.distance - b.distance)
       .slice(0, 3);

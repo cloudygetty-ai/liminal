@@ -55,6 +55,37 @@ test('nonzero weight once both labels clear the minimum', () => {
   assert.ok(r.score > 0.5); // nearest neighbors are the 'door' vectors
 });
 
+// Regression test for Important finding I2 from the whole-branch review:
+// a bank entry with a missing or mismatched-length embedding (corrupt
+// save, a future model change) must not crash cosineDistance mid-capture —
+// it should simply be skipped from ranking, same as if it weren't there.
+test('skips bank entries with missing or mismatched-length embeddings instead of throwing', () => {
+  const confirmed = [
+    ...Array(MIN_BANK_PER_LABEL).fill({ label: 'door', embedding: [1, 0] }),
+    ...Array(MIN_BANK_PER_LABEL).fill({ label: 'normal', embedding: [0, 1] }),
+    { label: 'door', embedding: undefined },       // corrupt: no embedding
+    { label: 'door', embedding: [1, 0, 0] },        // corrupt: wrong length
+  ];
+  assert.doesNotThrow(() => fewShotProbability([1, 0], confirmed));
+  const r = fewShotProbability([1, 0], confirmed);
+  assert.ok(r.weight > 0);
+  assert.ok(r.score > 0.5);
+  // Counts reflect every labeled entry (what the user actually confirmed),
+  // corrupt or not — only ranking skips the unusable ones.
+  assert.strictEqual(r.doorCount, MIN_BANK_PER_LABEL + 2);
+  assert.strictEqual(r.normalCount, MIN_BANK_PER_LABEL);
+});
+
+test('falls back to zero weight when every entry is unusable despite clearing the count minimum', () => {
+  const confirmed = [
+    ...Array(MIN_BANK_PER_LABEL).fill({ label: 'door', embedding: undefined }),
+    ...Array(MIN_BANK_PER_LABEL).fill({ label: 'normal', embedding: undefined }),
+  ];
+  const r = fewShotProbability([1, 0], confirmed);
+  assert.strictEqual(r.score, 0);
+  assert.strictEqual(r.weight, 0);
+});
+
 // ── blendProbability ─────────────────────────────────────────
 test('returns pixelProbability unchanged when weight is 0', () => {
   assert.strictEqual(blendProbability(0.42, { score: 1, weight: 0 }), 0.42);
