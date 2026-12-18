@@ -1221,6 +1221,7 @@ html, body { background: var(--bg); color: var(--text-dim); font-family: 'DM Mon
 <div class="flash-overlay" id="flash-overlay"></div>
 
 <script src="scoring.js"></script>
+<script src="scandb.js"></script>
 <script>
 'use strict';
 // ═══════════════════════════════════════════════════════════
@@ -3436,56 +3437,10 @@ const floorPlan = {
 // ═══════════════════════════════════════════════════════════
 //  FEATURE 4 — IndexedDB scan history
 // ═══════════════════════════════════════════════════════════
-const scanDB = {
-  db: null,
-  STORE: 'scans',
-
-  async open() {
-    return new Promise((res, rej) => {
-      const req = indexedDB.open('LIMINAL_SCANS', 2);
-      req.onupgradeneeded = e => {
-        const db = e.target.result;
-        if (!db.objectStoreNames.contains(this.STORE)) {
-          const store = db.createObjectStore(this.STORE, {keyPath: 'id', autoIncrement: true});
-          store.createIndex('timestamp', 'timestamp', {unique: false});
-          store.createIndex('probability', 'probability', {unique: false});
-        }
-      };
-      req.onsuccess = e => { this.db = e.target.result; res(this.db); };
-      req.onerror   = () => rej(req.error);
-    });
-  },
-
-  async save(record) {
-    if (!this.db) await this.open();
-    return new Promise((res, rej) => {
-      const tx = this.db.transaction(this.STORE, 'readwrite');
-      const req = tx.objectStore(this.STORE).add(record);
-      req.onsuccess = () => res(req.result);
-      req.onerror   = () => rej(req.error);
-    });
-  },
-
-  async getAll() {
-    if (!this.db) await this.open();
-    return new Promise((res, rej) => {
-      const tx  = this.db.transaction(this.STORE, 'readonly');
-      const req = tx.objectStore(this.STORE).index('timestamp').getAll();
-      req.onsuccess = () => res(req.result.reverse()); // newest first
-      req.onerror   = () => rej(req.error);
-    });
-  },
-
-  async clear() {
-    if (!this.db) await this.open();
-    return new Promise((res, rej) => {
-      const tx  = this.db.transaction(this.STORE, 'readwrite');
-      const req = tx.objectStore(this.STORE).clear();
-      req.onsuccess = () => res();
-      req.onerror   = () => rej(req.error);
-    });
-  },
-};
+// scanDB lives in scandb.js (loaded via <script> above) so it's
+// unit-testable in Node against fake-indexeddb. This app's own copy is
+// LiminalScanDB.scanDB; orchestration (auto-open on load) stays here.
+const scanDB = LiminalScanDB.scanDB;
 
 // Initialize DB on load
 scanDB.open().catch(() => {});

@@ -1,6 +1,6 @@
 // LIMINAL Service Worker v1.0
 const CACHE = 'liminal-v1';
-const ASSETS = ['/', '/index.html', '/manifest.json', '/liminal-logo.svg', '/scoring.js'];
+const ASSETS = ['/', '/index.html', '/manifest.json', '/liminal-logo.svg', '/scoring.js', '/scandb.js'];
 
 self.addEventListener('install', e => {
   e.waitUntil(
