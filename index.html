@@ -1148,6 +1148,10 @@ html, body { background: var(--bg); color: var(--text-dim); font-family: 'DM Mon
   <div class="section-label">RAW PIXEL SIGNALS</div>
   <div class="signal-grid mb-12" id="signal-grid"></div>
   <div class="zone-card mb-12">
+    <div class="section-label">PROBABLE SWING DIRECTION</div>
+    <div id="swing-diagram-container"></div>
+  </div>
+  <div class="zone-card mb-12">
     <div class="section-label">ZONE ANALYSIS</div>
     <div id="zones-container"></div>
   </div>
@@ -1529,6 +1533,7 @@ function analyzePixels(canvas, distanceFt) {
   const lD = lS ? lEdge / lS : 0;
   const rD = rS ? rEdge / rS : 0;
   const symBreak = Math.abs(lD - rD) / (Math.max(lD, rD) + 1e-6);
+  const signedSymmetry = LiminalScoring.signedSymmetryDiff(lD, rD);
 
   // ── Hough vertical line detection ──────────────────────────
   const hough = houghVerticals(edgeMag, w, h, edgeThreshold * 0.8);
@@ -1543,6 +1548,7 @@ function analyzePixels(canvas, distanceFt) {
     horizontalLines: Math.min(horizEdges / samples * 15, 1),
     contrastUniform: 1 - Math.min(contrastSum / samples / 70, 1),
     symmetryBreak:   symBreak,
+    signedSymmetry:  signedSymmetry,
     avgBrightness:   brightSum / samples / 255,
     houghSeamScore:  hough.seamScore,
     glcmContrast:    glcm.contrast,
@@ -2043,6 +2049,60 @@ function buildResults(metrics) {
   ];
 
   return {probability, probLow, probHigh, margin, findings, zones: smartZones, metrics};
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Swing diagram — door-opening direction from signed symmetry
+// ═══════════════════════════════════════════════════════════
+// Renders an SVG arc suggesting which way a hidden door would swing,
+// following the field-guide visual language established by #vg-seam
+// (dark wall panels, gold strokes, DM Mono labels).
+//
+// HEURISTIC, NOT A VERIFIED PHYSICAL RULE: `signedSymmetry` only measures
+// which half of the frame has denser edge activity (positive = right
+// denser, negative = left denser). We render the swing arc opening away
+// from the denser side — the intuition being that a hinge/jamb tends to
+// sit on the busier (more architectural detail) side and the door swings
+// into the clearer space — but this has not been validated against real
+// hidden-door hardware, and should be read as a suggestion, not a
+// measurement. Below SWING_CONFIDENCE_THRESHOLD the signal is too weak to
+// guess a side at all, so we fall back to a generic centered arc.
+function renderSwingDiagram(signedSymmetry) {
+  const confident = Math.abs(signedSymmetry) >= LiminalScoring.SWING_CONFIDENCE_THRESHOLD;
+  // Positive signedSymmetry → right half denser → arc opens left (swings away from the denser right side).
+  const opensLeft = confident ? signedSymmetry > 0 : null;
+
+  const W = 360, H = 140;
+  const doorX = W / 2;
+  const hingeY = 20, floorY = H - 20;
+  const doorLen = floorY - hingeY;
+
+  let arcPath = '';
+  let sweepLabel = 'INSUFFICIENT SIGNAL';
+  let strokeColor = '#555566';
+
+  if (opensLeft === null) {
+    // Generic/unlocated arc: a small symmetric double-headed sweep, no sided claim.
+    arcPath = `M ${doorX - 34} ${floorY} A 34 34 0 0 1 ${doorX + 34} ${floorY}`;
+    sweepLabel = 'DIRECTION UNCERTAIN';
+    strokeColor = '#555566';
+  } else {
+    const openX = opensLeft ? doorX - doorLen : doorX + doorLen;
+    const sweepFlag = opensLeft ? 0 : 1;
+    arcPath = `M ${doorX} ${hingeY} A ${doorLen} ${doorLen} 0 0 ${sweepFlag} ${openX} ${floorY}`;
+    sweepLabel = opensLeft ? 'SWINGS LEFT (EST.)' : 'SWINGS RIGHT (EST.)';
+    strokeColor = '#c9a84c';
+  }
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" style="font-family:'DM Mono',monospace;width:100%">
+      <rect width="${W}" height="${H}" fill="#0a0a0f"/>
+      <line x1="40" y1="${floorY}" x2="${W - 40}" y2="${floorY}" stroke="#1a1a24" stroke-width="1"/>
+      <line x1="${doorX}" y1="${hingeY}" x2="${doorX}" y2="${floorY}" stroke="#c9a84c" stroke-width="2.5"/>
+      <circle cx="${doorX}" cy="${hingeY}" r="3" fill="#c9a84c"/>
+      <path d="${arcPath}" fill="none" stroke="${strokeColor}" stroke-width="1.5" stroke-dasharray="4 3" opacity="0.8"/>
+      <text x="${W/2}" y="${H - 4}" text-anchor="middle" font-size="8" letter-spacing="1.5" fill="${strokeColor}">${sweepLabel}</text>
+    </svg>`;
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -3081,6 +3141,10 @@ Respond ONLY in this exact JSON (no markdown backticks, no text outside JSON):
       sgEl.appendChild(cell);
       setTimeout(() => cell.querySelector('.signal-bar').style.width = pv + '%', 60);
     });
+
+    // Swing diagram — signed-symmetry-driven, confidence-gated
+    const swingEl = document.getElementById('swing-diagram-container');
+    if (swingEl) swingEl.innerHTML = renderSwingDiagram(m.signedSymmetry || 0);
 
     // Zones
     const zEl = document.getElementById('zones-container');
