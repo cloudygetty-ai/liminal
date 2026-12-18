@@ -1,0 +1,7 @@
+{
+  "name": "liminal",
+  "private": true,
+  "type": "commonjs",
+  "scripts": { "test": "node --test test/*.test.js" },
+  "devDependencies": { "fake-indexeddb": "^6.0.0" }
+}
