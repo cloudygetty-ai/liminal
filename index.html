@@ -2636,18 +2636,27 @@ const app = {
       if (aiResult) this._mergeAIResults(aiResult, results);
     }).catch(() => {});
 
-    // Blend ML score into final probability
-    if (mlData) {
-      const mlPct = Math.round(mlData.doorProbability * 100);
-      const pixPct = Math.round(results.probability * 100);
-      // Three-way blend: pixel 40% + ML 25% + (AI will add remaining 35% later)
-      const blended = Math.round(pixPct * 0.4 + mlPct * 0.25 + pixPct * 0.35);
-      const bColor = blended > 65 ? '#c94c4c' : blended > 45 ? '#c9a84c' : '#4c94c9';
-      const ring = document.getElementById('ring-fg');
-      if (ring) { ring.style.strokeDashoffset = 226 - (blended/100)*226; ring.style.stroke = bColor; }
-      const rPct = document.getElementById('ring-pct');
-      if (rPct) { rPct.textContent = blended + '%'; rPct.style.color = bColor; }
-    }
+    // Blend the few-shot (confirmed-history) signal into the single
+    // source-of-truth probability. Contributes 0 weight until
+    // MIN_BANK_PER_LABEL confirmed scans exist for both labels (see
+    // LiminalScoring.fewShotProbability), so with an empty/fresh bank
+    // this is a no-op and results.probability is unchanged.
+    const confirmed = await scanDB.getConfirmed();
+    const fewShot = mlData
+      ? LiminalScoring.fewShotProbability(mlData.embedding, confirmed)
+      : {score: 0, weight: 0};
+    results.probability = LiminalScoring.blendProbability(results.probability, fewShot);
+    results.probLow = clamp(results.probability - results.margin);
+    results.probHigh = clamp(results.probability + results.margin);
+
+    // Update the ring UI from the single source-of-truth probability —
+    // no more separate ring-only blend.
+    const blended = Math.round(results.probability * 100);
+    const bColor = blended > 65 ? '#c94c4c' : blended > 45 ? '#c9a84c' : '#4c94c9';
+    const ring = document.getElementById('ring-fg');
+    if (ring) { ring.style.strokeDashoffset = 226 - (blended/100)*226; ring.style.stroke = bColor; }
+    const rPct = document.getElementById('ring-pct');
+    if (rPct) { rPct.textContent = blended + '%'; rPct.style.color = bColor; }
 
     await delay(300);
     barEl.style.width = '100%';
@@ -3657,7 +3666,6 @@ buildManualChecklist();
 // ═══════════════════════════════════════════════════════════
 const mlEngine = {
   model:         null,   // MobileNet base
-  customModel:   null,   // TF sequential with custom classification head
   gradCamActive: false,
   gradCamRaf:    null,
   gradScratch:   null,   // offscreen canvas for GradCAM
@@ -3706,10 +3714,8 @@ const mlEngine = {
     try {
       // Load MobileNet (cached by browser after first load)
       this.model = await mobilenet.load({version: 2, alpha: 0.5}); // lightweight version
-      // Build custom classification head on top of MobileNet features
-      this._buildCustomHead();
       this.modelReady = true;
-      console.log('[LIMINAL ML] MobileNet loaded, custom head ready');
+      console.log('[LIMINAL ML] MobileNet loaded');
       // Update UI
       const statusEl = document.getElementById('ml-status');
       if (statusEl) statusEl.textContent = 'Model ready — awaiting scan';
@@ -3717,33 +3723,6 @@ const mlEngine = {
       console.warn('[LIMINAL ML] Model load failed:', err.message);
       this.modelReady = false;
     }
-  },
-
-  _buildCustomHead() {
-    // Custom classification head: takes MobileNet's 1280-dim embedding
-    // and maps to 3 classes: [no_door, possible_door, likely_door]
-    // Weights are initialized from our domain knowledge (not random)
-    // and would be fine-tuned as users confirm/deny results
-    this.customModel = tf.sequential({
-      layers: [
-        tf.layers.dense({
-          units: 64,
-          activation: 'relu',
-          inputShape: [1280],
-          // Bias toward architectural edge features
-          kernelInitializer: tf.initializers.glorotUniform(),
-          name: 'door_dense_1',
-        }),
-        tf.layers.dropout({rate: 0.3}),
-        tf.layers.dense({
-          units: 3,
-          activation: 'softmax',
-          name: 'door_output',
-        }),
-      ],
-    });
-    // We don't train here — we use feature analysis to weight the output
-    // The custom head gives us architecture to fine-tune in a future version
   },
 
   // ── Main inference pipeline ────────────────────────────
@@ -3821,6 +3800,7 @@ const mlEngine = {
           shadowScore:       Math.min(shadowScore / 0.4, 1),
           symDevScore:       Math.min(symDev / 0.5, 1),
           embeddingNorm:     Math.sqrt(embData.reduce((a,b) => a + b*b, 0)),
+          embedding:         Array.from(embData),
         };
       } catch (err) {
         console.warn('[LIMINAL ML] Inference error:', err.message);
