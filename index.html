@@ -1055,6 +1055,7 @@ html, body { background: var(--bg); color: var(--text-dim); font-family: 'DM Mon
     <button class="sec-btn" id="luma-btn"  onclick="app.toggleLuma()">📊 LUMA</button>
     <button class="sec-btn" id="baseline-btn" onclick="app.captureBaseline()" title="Scan a clean wall first — improves accuracy">⊞ BASELINE</button>
     <button class="sec-btn" id="session-btn" onclick="app.toggleSessionMode()" title="Multi-wall session mode">⊞ SESSION</button>
+    <button class="sec-btn" id="sweep-btn" onclick="app.toggleSweepMode()" title="Raking-light sweep — a seam only 1–3mm wide can hide in flat light but throws a shadow under a light swept across it at a low angle">🔦 SWEEP</button>
   </div>
 
   <div class="tips-grid">
@@ -1150,6 +1151,10 @@ html, body { background: var(--bg); color: var(--text-dim); font-family: 'DM Mon
   <div class="zone-card mb-12">
     <div class="section-label">PROBABLE SWING DIRECTION</div>
     <div id="swing-diagram-container"></div>
+  </div>
+  <div class="zone-card mb-12" id="sweep-compare-card" style="display:none">
+    <div class="section-label">RAKING-LIGHT SWEEP — BEFORE / AFTER</div>
+    <div id="sweep-compare-container"></div>
   </div>
   <div class="zone-card mb-12">
     <div class="section-label">ZONE ANALYSIS</div>
@@ -2106,6 +2111,100 @@ function renderSwingDiagram(signedSymmetry) {
 }
 
 // ═══════════════════════════════════════════════════════════
+//  Raking-light sweep — before/after shadow-movement diff
+// ═══════════════════════════════════════════════════════════
+// There's no existing pixel-diff precedent in this codebase to match, so
+// the approach chosen here (and why) is spelled out for future readers:
+//
+// 1. Downscale both frames onto a small (48×36) grid of blocks — cheap,
+//    and matches the resolution the rest of analyzePixels() already
+//    reasons at (it strides by `step` pixels, not every pixel).
+// 2. For each block, take the luma difference between "before" and
+//    "after". A swept light changes *shadow* position, which shows up as
+//    a luma shift; plain sensor/compression noise also produces luma
+//    shift, but noise is spatially uncorrelated from block to block.
+// 3. HEURISTIC GATE (not a validated edge detector): only keep a block as
+//    "moved" if ALSO at least one of its 4-neighbors exceeds the same
+//    threshold. A real shadow edge moves as a connected line, so it
+//    should light up contiguous blocks; isolated single-block spikes are
+//    treated as noise and dropped. This is a coherence heuristic, not a
+//    measurement of an actual physical shadow — flag it to the user as
+//    such, same spirit as the swing diagram's own disclaimer.
+async function sweepDiffHighlights(beforeUrl, afterUrl) {
+  const loadImg = url => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('sweep frame failed to decode'));
+    img.src = url;
+  });
+  const [beforeImg, afterImg] = await Promise.all([loadImg(beforeUrl), loadImg(afterUrl)]);
+
+  const GRID_W = 48, GRID_H = 36;
+  const sample = img => {
+    const c = document.createElement('canvas');
+    c.width = GRID_W; c.height = GRID_H;
+    c.getContext('2d').drawImage(img, 0, 0, GRID_W, GRID_H);
+    return c.getContext('2d').getImageData(0, 0, GRID_W, GRID_H).data;
+  };
+  const beforeData = sample(beforeImg);
+  const afterData = sample(afterImg);
+
+  const luma = (data, i) => data[i] * 0.299 + data[i+1] * 0.587 + data[i+2] * 0.114;
+  const diffGrid = new Float32Array(GRID_W * GRID_H);
+  const THRESHOLD = 18; // luma points, out of 255 — empirical, tune-by-eye starting point
+  for (let i = 0; i < GRID_W * GRID_H; i++) {
+    diffGrid[i] = Math.abs(luma(beforeData, i * 4) - luma(afterData, i * 4));
+  }
+
+  const flagged = [];
+  for (let y = 0; y < GRID_H; y++) {
+    for (let x = 0; x < GRID_W; x++) {
+      const idx = y * GRID_W + x;
+      if (diffGrid[idx] < THRESHOLD) continue;
+      const neighbors = [
+        x > 0 ? diffGrid[idx - 1] : 0,
+        x < GRID_W - 1 ? diffGrid[idx + 1] : 0,
+        y > 0 ? diffGrid[idx - GRID_W] : 0,
+        y < GRID_H - 1 ? diffGrid[idx + GRID_W] : 0,
+      ];
+      if (neighbors.some(n => n >= THRESHOLD)) flagged.push({x, y});
+    }
+  }
+
+  return { gridW: GRID_W, gridH: GRID_H, flagged, afterImg };
+}
+
+// Renders the before/after compare view (two frames + flagged-region
+// overlay on the "after" frame) into container.innerHTML, asynchronously.
+async function renderSweepCompare(container, beforeUrl, afterUrl) {
+  container.innerHTML = '<div style="font-size:9px;color:var(--text-ghost);padding:8px 0">Analyzing sweep frames…</div>';
+  try {
+    const { gridW, gridH, flagged } = await sweepDiffHighlights(beforeUrl, afterUrl);
+    const dots = flagged.map(p =>
+      `<rect x="${(p.x / gridW) * 100}%" y="${(p.y / gridH) * 100}%" width="${100/gridW}%" height="${100/gridH}%" fill="#c9a84c" opacity="0.45"/>`
+    ).join('');
+    const note = flagged.length
+      ? `${flagged.length} region(s) show a shadow shift consistent with the sweep — not a confirmed seam, just where to look closer.`
+      : 'No consistent shadow movement detected across the sweep.';
+    container.innerHTML = `
+      <div style="display:flex;gap:8px">
+        <div style="flex:1;position:relative;border-radius:6px;overflow:hidden;border:1px solid var(--border2)">
+          <img src="${beforeUrl}" style="width:100%;display:block">
+          <div style="position:absolute;bottom:3px;left:5px;font-size:7px;letter-spacing:1px;color:#c9a84caa">BEFORE</div>
+        </div>
+        <div style="flex:1;position:relative;border-radius:6px;overflow:hidden;border:1px solid var(--border2)">
+          <img src="${afterUrl}" style="width:100%;display:block">
+          <svg style="position:absolute;top:0;left:0;width:100%;height:100%" preserveAspectRatio="none" viewBox="0 0 100 100">${dots}</svg>
+          <div style="position:absolute;bottom:3px;left:5px;font-size:7px;letter-spacing:1px;color:#c9a84caa">AFTER</div>
+        </div>
+      </div>
+      <div style="font-size:9px;color:var(--text-ghost);margin-top:7px;line-height:1.6">${note}</div>`;
+  } catch (err) {
+    container.innerHTML = `<div style="font-size:9px;color:var(--text-ghost)">Could not compare sweep frames — ${err.message}</div>`;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
 //  APP
 // ═══════════════════════════════════════════════════════════
 const app = {
@@ -2133,6 +2232,8 @@ const app = {
   frameCount:     1,
   isBaselineMode: false,
   lastHoughMap:   null,
+  sweepMode:      false,
+  sweepBeforeAfter: null, // {before: dataURL, after: dataURL} from the last sweep capture
 
   setDist(d) {
     this.distanceFt = d;
@@ -2440,6 +2541,28 @@ const app = {
     haptic(8);
   },
 
+  // ── Raking-light sweep mode ─────────────────────────────────
+  // Not a new detection *algorithm* so much as a capture mode: it leans on
+  // the existing frameAccumulator burst-capture path (already used by the
+  // FRAMES selector), but over a longer window so the user has time to
+  // physically sweep a flashlight across the surface at a low angle while
+  // frames are collected. The results screen then compares the first and
+  // last frames of that burst (see _sweepDiff below).
+  toggleSweepMode() {
+    this.sweepMode = !this.sweepMode;
+    document.getElementById('sweep-btn')?.classList.toggle('active', this.sweepMode);
+    const titleEl = document.getElementById('cam-inst-title');
+    const bodyEl  = document.querySelector('.cam-instruction-body');
+    if (this.sweepMode) {
+      if (titleEl) titleEl.textContent = 'SWEEP MODE ARMED';
+      if (bodyEl) bodyEl.textContent = 'Tap scan, then slowly sweep a flashlight across the surface at a low angle until it finishes';
+    } else {
+      if (titleEl) titleEl.textContent = 'POSITION CAMERA';
+      if (bodyEl) bodyEl.textContent = 'Pinch to zoom · Tap to focus · Fill frame';
+    }
+    haptic(8);
+  },
+
   // ── Freeze ────────────────────────────────────────────────
   toggleFreeze() {
     this.frozen = !this.frozen;
@@ -2631,7 +2754,14 @@ const app = {
 
     // ── Multi-frame capture ──────────────────────────────────
     frameAccumulator.clear();
-    const targetFrames = this.frameCount || 1;
+    this.sweepBeforeAfter = null;
+    // Raking-light sweep: a longer, slower burst (8 frames, ~220ms apart —
+    // ~1.7s total) gives the user time to physically sweep a flashlight
+    // across the surface. The before/after view (see renderResults) always
+    // compares the FIRST and LAST frame of whichever burst just ran.
+    const sweepActive = this.sweepMode && !this.frozen;
+    const targetFrames = sweepActive ? 8 : (this.frameCount || 1);
+    const sweepIntervalMs = 220;
     const vid = document.getElementById('camera-video');
     let canvas;
 
@@ -2641,18 +2771,26 @@ const app = {
       logEl.innerHTML = ''; barEl.style.width = '0%';
 
       for (let f = 0; f < targetFrames; f++) {
-        if (f > 0) await delay(200); // 200ms between frames
+        if (f > 0) await delay(sweepActive ? sweepIntervalMs : 200);
         canvas = this.captureFrame();
         frameAccumulator.add(canvas);
+        if (sweepActive && f === 0) {
+          this.sweepBeforeAfter = { before: canvas.toDataURL('image/jpeg', 0.75), after: null };
+        }
         const pct = Math.round((f + 1) / targetFrames * 50); // first 50% = frame capture
         barEl.style.width = pct + '%';
         metric.textContent = `FRAME ${f+1}/${targetFrames}`;
         const e = document.createElement('div');
         e.className = 'proc-log-entry active';
-        e.textContent = `▶ Capturing frame ${f+1} of ${targetFrames}...`;
+        e.textContent = sweepActive
+          ? `▶ Sweeping light — frame ${f+1} of ${targetFrames}...`
+          : `▶ Capturing frame ${f+1} of ${targetFrames}...`;
         logEl.appendChild(e);
         if (f > 0) logEl.children[f-1].className = 'proc-log-entry done';
         logEl.scrollTop = logEl.scrollHeight;
+      }
+      if (sweepActive && this.sweepBeforeAfter) {
+        this.sweepBeforeAfter.after = canvas.toDataURL('image/jpeg', 0.75);
       }
       // Add median-stacked log entry
       await delay(150);
@@ -3145,6 +3283,16 @@ Respond ONLY in this exact JSON (no markdown backticks, no text outside JSON):
     // Swing diagram — signed-symmetry-driven, confidence-gated
     const swingEl = document.getElementById('swing-diagram-container');
     if (swingEl) swingEl.innerHTML = renderSwingDiagram(m.signedSymmetry || 0);
+
+    // Raking-light sweep before/after (only present when SWEEP mode was on for this scan)
+    const sweepCard = document.getElementById('sweep-compare-card');
+    const sweepEl = document.getElementById('sweep-compare-container');
+    if (this.sweepBeforeAfter && this.sweepBeforeAfter.before && this.sweepBeforeAfter.after) {
+      sweepCard.style.display = 'block';
+      renderSweepCompare(sweepEl, this.sweepBeforeAfter.before, this.sweepBeforeAfter.after);
+    } else if (sweepCard) {
+      sweepCard.style.display = 'none';
+    }
 
     // Zones
     const zEl = document.getElementById('zones-container');
