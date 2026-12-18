@@ -2208,16 +2208,63 @@ const app = {
         const col = r.probability > 0.65 ? '#c94c4c' : r.probability > 0.45 ? '#c9a84c' : '#4c94c9';
         const div = document.createElement('div');
         div.className = 'history-entry';
+        div.dataset.historyId = r.id;
+        const confirmUI = r.label
+          ? `<div class="confirm-badge" style="font-size:7px;letter-spacing:0.08em;color:var(--gold);margin-top:4px">CONFIRMED: ${r.label.toUpperCase()}</div>`
+          : `<div class="confirm-controls" style="display:flex;gap:6px;margin-top:4px">
+               <button class="confirm-btn" style="font-size:7px;letter-spacing:0.08em;padding:3px 7px;background:var(--surface2);border:1px solid var(--border2);border-radius:4px;color:var(--text-dim)" onclick="event.stopPropagation(); app.confirmScan(${r.id}, 'door')">DOOR</button>
+               <button class="confirm-btn" style="font-size:7px;letter-spacing:0.08em;padding:3px 7px;background:var(--surface2);border:1px solid var(--border2);border-radius:4px;color:var(--text-dim)" onclick="event.stopPropagation(); app.confirmScan(${r.id}, 'normal')">NORMAL</button>
+             </div>
+             <div class="confirm-error" style="font-size:7px;color:#c94c4c;margin-top:3px"></div>`;
         div.innerHTML = `
           ${r.thumb ? `<img class="history-entry-thumb" src="${r.thumb}">` : '<div class="history-entry-thumb" style="background:var(--surface2)"></div>'}
           <div class="history-entry-info">
             <div class="history-entry-prob" style="color:${col}">${Math.round(r.probability*100)}%</div>
-            <div class="history-entry-meta">${r.label||'SCAN'} · ${r.findings||0} anomalies · ${r.date||''}</div>
+            <div class="history-entry-meta">${r.findings||0} anomalies · ${r.date||''}</div>
             ${r.aiProbability ? `<div style="font-size:8px;color:#c9a84c55;margin-top:2px">AI: ${r.aiProbability}%</div>` : ''}
+            ${confirmUI}
           </div><div style="font-size:16px;color:var(--text-ghost)">›</div>`;
         el.appendChild(div);
       });
     } catch { el.innerHTML = '<div style="text-align:center;padding:20px;font-size:10px;color:var(--text-ghost)">Could not load history.</div>'; }
+  },
+
+  // Re-derives the MobileNet embedding for a saved history thumbnail and
+  // records the user's door/normal label for it (see scandb.js confirm()).
+  // Confirming an already-confirmed entry overwrites its label rather than
+  // creating a duplicate bank entry. On any failure (missing/corrupt
+  // thumbnail, ML inference unavailable), the label is left unset so the
+  // entry stays retryable, and an inline error is shown instead.
+  async confirmScan(id, label) {
+    const entryEl = document.querySelector(`.history-entry[data-history-id="${id}"]`);
+    const errorEl = entryEl ? entryEl.querySelector('.confirm-error') : null;
+    if (errorEl) errorEl.textContent = '';
+    try {
+      const records = await scanDB.getAll();
+      const record = records.find(r => r.id === id);
+      if (!record || !record.thumb) throw new Error('no saved thumbnail for this scan');
+
+      const img = await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error('thumbnail could not be decoded'));
+        image.src = record.thumb;
+      });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      canvas.getContext('2d').drawImage(img, 0, 0);
+
+      const result = await mlEngine.infer(canvas);
+      if (!result) throw new Error('ML inference unavailable — try again once the model has loaded');
+
+      await scanDB.confirm(id, label, result.embedding);
+      await this._renderHistoryScreen();
+    } catch (err) {
+      console.warn('[LIMINAL] confirmScan failed:', err.message);
+      if (errorEl) errorEl.textContent = 'Could not confirm — ' + err.message;
+    }
   },
 
   stopStream() {
